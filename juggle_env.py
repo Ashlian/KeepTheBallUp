@@ -9,7 +9,7 @@ MODEL_PATH = "models/universal_robots_ur5e/juggle_scene.xml"
 
 # ---------- config ----------
 FRAME_SKIP = 10              # physics steps per policy step: 10 x 0.002 s = 50 Hz control
-MAX_EPISODE_STEPS = 1500     # 30 s at 50 Hz
+MAX_EPISODE_STEPS = 1500     # 30 s at 50 Hz. Training time limit; pass max_episode_steps=None for no limit
 # How far (radians) each joint may move below / above its home angle.
 #   pan:     +/- pi  -> full 360 degree turn of the base
 #   wrist_1, wrist_2: only -0.15 on the low side; past that the paddle tilts into the forearm
@@ -22,27 +22,30 @@ ACTION_HIGH = np.array([ np.pi,  1.0,  1.0,   1.0,    1.0,    0.5])
 SPAWN_MIN_RADIUS, SPAWN_MAX_RADIUS = 0.2, 0.55
 SPAWN_MIN_Z, SPAWN_MAX_Z = 1.5, 2.25
 
-#! Make hits only count when launching ball above a certain threshold
-#! Punish double bounce gimmick
+
 
 # ---------- reward dials (TODO: tune) ----------
 W_ALIVE = 0.1          # Time: incentivize staying up
 W_HIT = 1.0            # # of hits (balloon launched off the paddle): incentivize
-MIN_LAUNCH_VZ = 0.6    # m/s upward when the balloon leaves the paddle for it to count as a hit.
+MIN_LAUNCH_VZ = 0.8    # m/s upward when the balloon leaves the paddle for it to count as a hit.
                        # Jitter on a still paddle leaves at < 0.05; passive bounces 0.58, 0.36, 0.24...
+MIN_HIT_VZ = 0.3       # NOT IN USE           
 W_ARM_TOUCH = -0.5     # Balloon touching any other part of the arm: punish (once per touch)
 W_RADIAL = -0.0        # Radial distance of balloon from the arm's base: punish
 W_HORIZ_VEL = -0.1     # Horizontal velocity of the balloon: punish
 W_JERK = -0.0         # Jerk / instability (change in action between steps): punish
 W_DROP = -5.0          # One-time penalty when the balloon hits the floor
-W_TRACK = 0.2          # Paddle under the balloon: incentivize (max W_TRACK per step, when right under it)
-TRACK_SCALE = 0.4      # meters; reward drops to ~37% at this horizontal distance, ~5% at 3x it
+W_TRACK = 0.22          # Paddle under the balloon: incentivize (max W_TRACK per step, when right under it)
+TRACK_SCALE = 0.5      # meters; reward drops to ~37% at this horizontal distance, ~5% at 3x it
 
 
 class JuggleEnv(gym.Env):
     metadata = {"render_modes": ["human"], "render_fps": 50}
 
-    def __init__(self, render_mode: str | None = None):
+    def __init__(self, render_mode: str | None = None, max_episode_steps: int | None = MAX_EPISODE_STEPS):
+        """max_episode_steps: end the episode after this many steps even if the balloon is
+        still up. None = no limit, the episode only ends when the balloon hits the floor."""
+        self.max_episode_steps = max_episode_steps
         self.model = mujoco.MjModel.from_xml_path(MODEL_PATH)
         self.data = mujoco.MjData(self.model)
         self.arm = UR5eArm(self.model, self.data)
@@ -105,7 +108,7 @@ class JuggleEnv(gym.Env):
         self.steps += 1
         reward, reward_info = self._compute_reward(action, hit, arm_touch, dropped)
         terminated = dropped
-        truncated = self.steps >= MAX_EPISODE_STEPS
+        truncated = self.max_episode_steps is not None and self.steps >= self.max_episode_steps
         self.prev_action = action
 
         if self.render_mode == "human":

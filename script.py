@@ -17,7 +17,7 @@ from juggle_env import JuggleEnv, FRAME_SKIP, ACTION_LOW, ACTION_HIGH
 
 MODE = "manual" if "--manual" in sys.argv else "random" if "--random" in sys.argv else "hold"
 
-env = JuggleEnv(render_mode="human")
+env = JuggleEnv(render_mode="human", max_episode_steps=None)  # run until the balloon drops
 step_time = env.model.opt.timestep * FRAME_SKIP  # sim seconds per env.step
 arm = env.arm
 
@@ -35,7 +35,7 @@ def slider_action():
 
 obs, _ = env.reset()
 env.render()  # opens the viewer
-episode_reward, hitss = 0.0, 0
+episode_reward, hits = 0.0, 0
 if MODE == "manual":
     print("Manual mode: open the right-hand panel > Control and drag the joint sliders.")
 

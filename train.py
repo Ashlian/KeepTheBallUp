@@ -78,7 +78,7 @@ def train(resume=False):
 
 
 def watch():
-    env = JuggleEnv(render_mode="human")
+    env = JuggleEnv(render_mode="human", max_episode_steps=None)  # run until the balloon drops
     model = PPO.load(MODEL_FILE)
     obs, _ = env.reset()
     env.render()  # opens the viewer
