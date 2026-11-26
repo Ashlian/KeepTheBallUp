@@ -25,10 +25,14 @@ SPAWN_MIN_Z, SPAWN_MAX_Z = 1.5, 2.25
 
 
 # ---------- reward dials (TODO: tune) ----------
-W_ALIVE = 0.1          # Time: incentivize staying up
+W_ALIVE = 0.125          # Time: incentivize staying up
 W_HIT = 1.0            # # of hits (balloon launched off the paddle): incentivize
-MIN_LAUNCH_VZ = 0.8    # m/s upward when the balloon leaves the paddle for it to count as a hit.
+MIN_LAUNCH_VZ = 1.0    # m/s upward when the balloon leaves the paddle for it to count as a hit.
                        # Jitter on a still paddle leaves at < 0.05; passive bounces 0.58, 0.36, 0.24...
+# Harder hits earn more: hit reward = W_HIT * min(launch_vz / HIT_VZ_SCALE, HIT_REWARD_CAP)
+#   launch 1.2 m/s (rises ~0.45 m) -> 0.4,  3.0 m/s (~1.15 m) -> 1.0,  4.5+ m/s -> 1.5 (cap)
+HIT_VZ_SCALE = 3.0     # m/s launch speed that earns exactly W_HIT
+HIT_REWARD_CAP = 1.5   # max multiple of W_HIT, so smashing it out of reach doesn't keep paying more
 MIN_HIT_VZ = 0.3       # NOT IN USE           
 W_ARM_TOUCH = -0.5     # Balloon touching any other part of the arm: punish (once per touch)
 W_RADIAL = -0.0        # Radial distance of balloon from the arm's base: punish
@@ -86,6 +90,7 @@ class JuggleEnv(gym.Env):
         self.arm.set_targets_from_action(action, ACTION_LOW, ACTION_HIGH)
 
         hit = False        # balloon left the paddle going up faster than MIN_LAUNCH_VZ
+        launch_vz = 0.0    # upward speed at that moment (m/s), used to scale the hit reward
         arm_touch = False  # balloon started touching any other part of the arm
         dropped = False
         for _ in range(FRAME_SKIP):
@@ -94,8 +99,10 @@ class JuggleEnv(gym.Env):
             # Hit = the moment paddle contact ends, if the balloon is launched upward fast enough.
             # Checked at release (not first touch) because the balloon is still falling on contact.
             if self.was_touching_paddle and not touching_paddle:
-                if self.balloon_joint.qvel[2] > MIN_LAUNCH_VZ:
+                vz = self.balloon_joint.qvel[2]
+                if vz > MIN_LAUNCH_VZ:
                     hit = True
+                    launch_vz = max(launch_vz, vz)
             # Arm touches count when contact starts, so one long touch counts once
             if touching_body and not self.was_touching_body:
                 arm_touch = True
@@ -106,14 +113,14 @@ class JuggleEnv(gym.Env):
                 break
 
         self.steps += 1
-        reward, reward_info = self._compute_reward(action, hit, arm_touch, dropped)
+        reward, reward_info = self._compute_reward(action, launch_vz, arm_touch, dropped)
         terminated = dropped
         truncated = self.max_episode_steps is not None and self.steps >= self.max_episode_steps
         self.prev_action = action
 
         if self.render_mode == "human":
             self.render()
-        info = {"hit": hit, "arm_touch": arm_touch, "reward_terms": reward_info}
+        info = {"hit": hit, "launch_vz": launch_vz, "arm_touch": arm_touch, "reward_terms": reward_info}
         return self._get_obs(), reward, terminated, truncated, info
 
     def render(self):
@@ -172,7 +179,8 @@ class JuggleEnv(gym.Env):
         ]).astype(np.float32)
         # TODO later: LIDAR / camera observations
 
-    def _compute_reward(self, action, hit, arm_touch, dropped):
+    def _compute_reward(self, action, launch_vz, arm_touch, dropped):
+        """launch_vz: upward launch speed of a hit this step, or 0.0 if there was no hit."""
         balloon = self._balloon_pos()
         balloon_vel = self._balloon_vel()
         # Horizontal (x, y) distance only: the balloon starts higher than the arm can reach,
@@ -183,7 +191,7 @@ class JuggleEnv(gym.Env):
         terms = {
             "track": W_TRACK * np.exp(-paddle_dist / TRACK_SCALE),
             "alive": W_ALIVE,
-            "hit": W_HIT * float(hit),
+            "hit": W_HIT * min(launch_vz / HIT_VZ_SCALE, HIT_REWARD_CAP),
             "arm_touch": W_ARM_TOUCH * float(arm_touch),
             "radial": W_RADIAL * np.linalg.norm(balloon[:2]),
             "horiz_vel": W_HORIZ_VEL * np.linalg.norm(balloon_vel[:2]),
