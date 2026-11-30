@@ -4,6 +4,7 @@ Run:  mjpython script.py            arm holds its home pose
       mjpython script.py --random   arm makes random moves
       mjpython script.py --manual   you drive the arm with the viewer's Control sliders
                                     (right-hand panel > Control, one slider per joint)
+Add --multi to any of these for the multi-ball scene, e.g. mjpython script.py --multi --manual
 
 Uses JuggleEnv, so spawning, hit detection, and rewards match training exactly.
 Handy after changing juggle_scene.xml (bounciness, mass, drag) or the reward weights.
@@ -17,7 +18,11 @@ from juggle_env import JuggleEnv, FRAME_SKIP, ACTION_LOW, ACTION_HIGH
 
 MODE = "manual" if "--manual" in sys.argv else "random" if "--random" in sys.argv else "hold"
 
-env = JuggleEnv(render_mode="human", max_episode_steps=None)  # run until the balloon drops
+MULTI = "--multi" in sys.argv
+
+# run until a balloon drops
+env = JuggleEnv(render_mode="human", max_episode_steps=None, multi=MULTI)
+print(f"{'Multi' if MULTI else 'Single'}-ball scene: {env.n_balloons} balloon(s)")
 step_time = env.model.opt.timestep * FRAME_SKIP  # sim seconds per env.step
 arm = env.arm
 
@@ -50,7 +55,7 @@ while env.viewer.is_running():
 
     obs, reward, terminated, truncated, info = env.step(action)
     episode_reward += reward
-    hits += info["hit"]
+    hits += info["n_hits"]
     if MODE == "manual" and info["hit"]:
         print(f"hit! ({hits} this episode)")
 
