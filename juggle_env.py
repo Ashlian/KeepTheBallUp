@@ -28,6 +28,16 @@ SPAWN_MIN_Z, SPAWN_MAX_Z = 1.5, 2.25
 SPAWN_Z_GAP = 0.75
 SPAWN_MIN_SEPARATION = 0.3   # meters between balloon centers at spawn, so they don't overlap
 
+# Which balloon to go after next (matters with several balloons; see _update_target).
+# The target is the balloon predicted to come down to paddle height soonest.
+HIT_Z = 0.78                 # balloon-center height when it touches the paddle at home
+                             # (paddle top 0.70 + balloon radius 0.08)
+BALLOON_TOP_FALL_SPEED = 0.99  # m/s, fastest a balloon falls (air drag balances its weight).
+                               # Measured in the sim; re-measure if you change balloon size,
+                               # mass, or gravcomp. Net gravity comes from gravcomp automatically.
+TARGET_SWITCH_MARGIN = 0.3   # seconds: only switch target if another balloon will arrive at least
+                             # this much sooner. Stops flip-flopping when two are nearly tied.
+
 
 
 # ---------- reward dials (TODO: tune) ----------
@@ -55,7 +65,8 @@ SPAWN_MIN_SEPARATION = 0.3   # meters between balloon centers at spawn, so they 
 #   min_hit_vz     NOT IN USE
 #
 # Multi-ball notes: hit / arm_touch / radial / horiz_vel add up across all balloons (so the
-# same weight pushes ~2x as hard with two balloons), and tracking follows the LOWEST balloon.
+# same weight pushes ~2x as hard with two balloons), and tracking follows the balloon
+# predicted to reach paddle height soonest. See JuggleEnv._update_target.
 
 SINGLE_REWARD = {
     "alive": 0.125,
@@ -78,13 +89,13 @@ MULTI_REWARD = {
     "hit": 1.0,
     "min_launch_vz": 1.0,
     "hit_vz_scale": 3.0,
-    "hit_reward_cap": 1.3,
+    "hit_reward_cap": 1.25,
     "arm_touch": -0.5,
     "radial": -0.0,
     "horiz_vel": -0.1,
     "jerk": -0.01,
     "drop": -5.0,
-    "track": 0.22,
+    "track": 0.25,
     "track_scale": 0.5,
     "min_hit_vz": 0.3,      # NOT IN USE
 }
@@ -114,6 +125,12 @@ class JuggleEnv(gym.Env):
         self.balloon_joints = [self.data.joint(self.model.body(n).jntadr[0]) for n in names]
         self.balloon_geoms = [int(self.model.body(n).geomadr[0]) for n in names]
         self.n_balloons = len(names)
+        # Net downward gravity on each balloon: gravcomp cancels that fraction of gravity
+        self.balloon_g = [
+            -self.model.opt.gravity[2] * (1 - self.model.body_gravcomp[self.model.body(n).id])
+            for n in names
+        ]
+        self.target = 0   # index of the balloon to hit next; set properly in reset()
         self.floor_geom = self.model.geom("floor").id
         self.paddle_geom = self.model.geom("paddle").id
 
@@ -141,6 +158,7 @@ class JuggleEnv(gym.Env):
         self.prev_action = np.zeros(self.arm.n_joints)
         self.was_touching_paddle[:] = False
         self.was_touching_body[:] = False
+        self.target = int(np.argmin(self._arrival_times()))  # no margin on a fresh start
         return self._get_obs(), {}
 
     def step(self, action):
@@ -170,6 +188,7 @@ class JuggleEnv(gym.Env):
                 break
 
         self.steps += 1
+        self._update_target()  # before the reward and observation, so both use the same target
         reward, reward_info = self._compute_reward(action, launch_vzs, n_arm_touches, dropped)
         terminated = dropped
         truncated = self.max_episode_steps is not None and self.steps >= self.max_episode_steps
@@ -182,6 +201,7 @@ class JuggleEnv(gym.Env):
             "n_hits": len(launch_vzs),                       # hits this step (can be >1 with several balloons)
             "launch_vz": max(launch_vzs, default=0.0),       # fastest launch this step
             "arm_touch": n_arm_touches > 0,
+            "target": self.target,                           # balloon index being tracked
             "reward_terms": reward_info,
         }
         return self._get_obs(), reward, terminated, truncated, info
@@ -243,6 +263,54 @@ class JuggleEnv(gym.Env):
     def _balloon_vel(self, i=0):
         return self.balloon_joints[i].qvel[:3].copy()
 
+    def _arrival_time(self, i):
+        """Predicted seconds until balloon i comes down to paddle height (HIT_Z).
+
+        Vertical motion only, with the balloon's net gravity and air drag (quadratic drag,
+        top fall speed BALLOON_TOP_FALL_SPEED). A rising balloon first climbs to its peak,
+        then falls. Checked against the sim: within 0.01 s for heights 0.9-2.5 m and launch
+        speeds from -0.9 to +4.5 m/s. 0 if it's already at/below paddle height and not rising."""
+        z, vz = self.balloon_joints[i].qpos[2], self.balloon_joints[i].qvel[2]
+        g, vt = self.balloon_g[i], BALLOON_TOP_FALL_SPEED
+        if z <= HIT_Z and vz <= 0:
+            return 0.0
+        k = g / vt ** 2  # drag constant
+        t = 0.0
+        if vz > 0:  # rising: time to reach the peak, and how much higher it gets
+            t += np.arctan(vz / vt) * vt / g
+            z += np.log1p(k * vz ** 2 / g) / (2 * k)
+            vz = 0.0
+        drop = z - HIT_Z
+        if drop <= 0:
+            return t  # peaks below paddle height
+        u = min(-vz, 0.999 * vt)                          # current falling speed
+        t0 = np.arctanh(u / vt) * vt / g                   # time a fall from rest takes to reach u
+        d0 = vt ** 2 / g * np.log(np.cosh(g * t0 / vt))    # ...and how far it falls meanwhile
+        return t + vt / g * np.arccosh(np.exp((d0 + drop) * g / vt ** 2)) - t0
+
+    def _arrival_times(self):
+        return np.array([self._arrival_time(i) for i in range(self.n_balloons)])
+
+    def _update_target(self):
+        """Keep the current target unless another balloon will reach paddle height at least
+        TARGET_SWITCH_MARGIN seconds sooner. Called once per step, after the physics.
+
+        Using predicted arrival time (not "lowest" or "lowest falling") means a balloon
+        that was only popped up a little stays the target, since it comes right back down,
+        while one that was launched high hands the target to the other balloon."""
+        times = self._arrival_times()
+        best = int(np.argmin(times))
+        if best != self.target and times[best] < times[self.target] - TARGET_SWITCH_MARGIN:
+            self.target = best
+
+    def _balloon_order(self):
+        """Balloon indices: the current target first, then the rest by predicted arrival
+        time. Used by BOTH the observation order and the tracking reward, so the balloon the
+        reward tracks is always in the first slot. With one balloon, it's always that one."""
+        times = self._arrival_times()
+        rest = sorted((i for i in range(self.n_balloons) if i != self.target), key=lambda i: times[i])
+        return [self.target] + rest
+
     def _get_obs(self):
         ee = self.arm.ee_pos
         parts = [
@@ -251,12 +319,12 @@ class JuggleEnv(gym.Env):
             ee,                       # 3
             self.arm.ee_vel,          # 3
         ]
-        # 9 per balloon, listed LOWEST FIRST (not by color/number). That way the balloon to hit
-        # next is always in the same slot, like the single-ball version. Listing them by color
-        # forced the policy to compare heights itself; in an 800k-step test, lowest-first got
-        # 8x more hits (0.40 vs 0.05 per episode) and longer episodes (175 vs 140 steps).
-        lowest_first = sorted(range(self.n_balloons), key=lambda i: self._balloon_pos(i)[2])
-        for i in lowest_first:
+        # 9 per balloon, listed in _balloon_order(): the balloon to hit next (the one the
+        # tracking reward follows) FIRST, not by color/number. That way the target is always in
+        # the same slot, like the single-ball version. Listing them by color forced the policy
+        # to work out the target itself; in an 800k-step test, target-first (then lowest-first)
+        # got 8x more hits (0.40 vs 0.05 per episode) and longer episodes (175 vs 140 steps).
+        for i in self._balloon_order():
             balloon = self._balloon_pos(i)
             parts += [
                 balloon,              # 3
@@ -270,12 +338,13 @@ class JuggleEnv(gym.Env):
         """launch_vzs: launch speed of each hit this step (empty list if no hits)."""
         positions = [self._balloon_pos(i) for i in range(self.n_balloons)]
         velocities = [self._balloon_vel(i) for i in range(self.n_balloons)]
-        # Track the lowest balloon: it's the one that needs hitting next.
+        # Track the balloon that needs hitting next: the one predicted to reach paddle height
+        # soonest, with a switching margin (see _update_target; it's also first in the observation).
         # Horizontal (x, y) distance only: the balloon starts higher than the arm can reach,
         # so the goal is to get the paddle underneath it, not up to it.
         # ee_pos is the center of the flange, which is also the paddle's center.
-        lowest = min(positions, key=lambda p: p[2])
-        paddle_dist = np.linalg.norm(lowest[:2] - self.arm.ee_pos[:2])
+        target = positions[self._balloon_order()[0]]
+        paddle_dist = np.linalg.norm(target[:2] - self.arm.ee_pos[:2])
 
         w = self.w  # SINGLE_REWARD or MULTI_REWARD
         terms = {
