@@ -31,24 +31,63 @@ SPAWN_MIN_SEPARATION = 0.3   # meters between balloon centers at spawn, so they 
 
 
 # ---------- reward dials (TODO: tune) ----------
-# In the multi-ball version: hit / arm-touch / drift terms add up across all balloons,
-# and tracking follows the lowest balloon (the one that needs hitting next).
-W_ALIVE = 0.125          # Time: incentivize staying up
-W_HIT = 1.0            # # of hits (balloon launched off the paddle): incentivize
-MIN_LAUNCH_VZ = 1.0    # m/s upward when the balloon leaves the paddle for it to count as a hit.
-                       # Jitter on a still paddle leaves at < 0.05; passive bounces 0.58, 0.36, 0.24...
-# Harder hits earn more: hit reward = W_HIT * min(launch_vz / HIT_VZ_SCALE, HIT_REWARD_CAP)
-#   launch 1.2 m/s (rises ~0.45 m) -> 0.4,  3.0 m/s (~1.15 m) -> 1.0,  4.5+ m/s -> 1.5 (cap)
-HIT_VZ_SCALE = 3.0     # m/s launch speed that earns exactly W_HIT
-HIT_REWARD_CAP = 1.5   # max multiple of W_HIT, so smashing it out of reach doesn't keep paying more
-MIN_HIT_VZ = 0.3       # NOT IN USE
-W_ARM_TOUCH = -0.5     # Balloon touching any other part of the arm: punish (once per touch)
-W_RADIAL = -0.0        # Radial distance of balloon from the arm's base: punish
-W_HORIZ_VEL = -0.1     # Horizontal velocity of the balloon: punish
-W_JERK = -0.01         # Jerk / instability (change in action between steps): punish
-W_DROP = -5.0          # One-time penalty when the balloon hits the floor
-W_TRACK = 0.22          # Paddle under the balloon: incentivize (max W_TRACK per step, when right under it)
-TRACK_SCALE = 0.5      # meters; reward drops to ~37% at this horizontal distance, ~5% at 3x it
+# Two independent sets: JuggleEnv uses SINGLE_REWARD for the one-ball scene and MULTI_REWARD
+# for the multi-ball scene. Changing one never affects the other. Retrain a version after
+# changing its set; its saved model doesn't store these.
+#
+# What each setting does (same keys in both sets):
+#   alive          Time: reward per step while every balloon is up
+#   hit            Hits (balloon launched off the paddle). Harder hits earn more:
+#                    hit reward = hit * min(launch_vz / hit_vz_scale, hit_reward_cap)
+#                    e.g. with 3.0 / 1.5: launch 1.2 m/s (rises ~0.45 m) -> 0.4x,
+#                    3.0 m/s (~1.15 m) -> 1.0x, 4.5+ m/s -> 1.5x (cap)
+#   min_launch_vz  m/s upward when the balloon leaves the paddle for it to count as a hit.
+#                    Jitter on a still paddle leaves at < 0.05; passive bounces 0.58, 0.36, 0.24...
+#   hit_vz_scale   m/s launch speed that earns exactly `hit`
+#   hit_reward_cap max multiple of `hit`, so smashing it out of reach doesn't keep paying more
+#   arm_touch      Balloon touching any other part of the arm: punish (once per touch)
+#   radial         Radial distance of balloon from the arm's base: punish
+#   horiz_vel      Horizontal velocity of the balloon: punish
+#   jerk           Jerk / instability (change in action between steps): punish
+#   drop           One-time penalty when a balloon hits the floor
+#   track          Paddle under the balloon: incentivize (max `track` per step, right under it)
+#   track_scale    meters; tracking reward drops to ~37% at this horizontal distance, ~5% at 3x
+#   min_hit_vz     NOT IN USE
+#
+# Multi-ball notes: hit / arm_touch / radial / horiz_vel add up across all balloons (so the
+# same weight pushes ~2x as hard with two balloons), and tracking follows the LOWEST balloon.
+
+SINGLE_REWARD = {
+    "alive": 0.125,
+    "hit": 1.0,
+    "min_launch_vz": 1.0,
+    "hit_vz_scale": 3.0,
+    "hit_reward_cap": 1.5,
+    "arm_touch": -0.5,
+    "radial": -0.0,
+    "horiz_vel": -0.1,
+    "jerk": -0.01,
+    "drop": -5.0,
+    "track": 0.22,
+    "track_scale": 0.5,
+    "min_hit_vz": 0.3,      # NOT IN USE
+}
+
+MULTI_REWARD = {
+    "alive": 0.125,
+    "hit": 1.0,
+    "min_launch_vz": 1.0,
+    "hit_vz_scale": 3.0,
+    "hit_reward_cap": 1.3,
+    "arm_touch": -0.5,
+    "radial": -0.0,
+    "horiz_vel": -0.1,
+    "jerk": -0.01,
+    "drop": -5.0,
+    "track": 0.22,
+    "track_scale": 0.5,
+    "min_hit_vz": 0.3,      # NOT IN USE
+}
 
 
 class JuggleEnv(gym.Env):
@@ -61,6 +100,7 @@ class JuggleEnv(gym.Env):
         multi: False = one red balloon, True = every balloon in juggle_scene_multi.xml."""
         self.max_episode_steps = max_episode_steps
         self.multi = multi
+        self.w = MULTI_REWARD if multi else SINGLE_REWARD   # this version's reward settings
         self.model = mujoco.MjModel.from_xml_path(MULTI_MODEL_PATH if multi else SINGLE_MODEL_PATH)
         self.data = mujoco.MjData(self.model)
         self.arm = UR5eArm(self.model, self.data)
@@ -118,7 +158,7 @@ class JuggleEnv(gym.Env):
                 # Checked at release (not first touch) because the balloon is still falling on contact.
                 if self.was_touching_paddle[i] and not touching_paddle[i]:
                     vz = self.balloon_joints[i].qvel[2]
-                    if vz > MIN_LAUNCH_VZ:
+                    if vz > self.w["min_launch_vz"]:
                         launch_vzs.append(vz)
                 # Arm touches count when contact starts, so one long touch counts once
                 if touching_body[i] and not self.was_touching_body[i]:
@@ -237,14 +277,15 @@ class JuggleEnv(gym.Env):
         lowest = min(positions, key=lambda p: p[2])
         paddle_dist = np.linalg.norm(lowest[:2] - self.arm.ee_pos[:2])
 
+        w = self.w  # SINGLE_REWARD or MULTI_REWARD
         terms = {
-            "track": W_TRACK * np.exp(-paddle_dist / TRACK_SCALE),
-            "alive": W_ALIVE,
-            "hit": sum(W_HIT * min(vz / HIT_VZ_SCALE, HIT_REWARD_CAP) for vz in launch_vzs),
-            "arm_touch": W_ARM_TOUCH * n_arm_touches,
-            "radial": W_RADIAL * sum(np.linalg.norm(p[:2]) for p in positions),
-            "horiz_vel": W_HORIZ_VEL * sum(np.linalg.norm(v[:2]) for v in velocities),
-            "jerk": W_JERK * float(np.sum((action - self.prev_action) ** 2)),
-            "drop": W_DROP * float(dropped),
+            "track": w["track"] * np.exp(-paddle_dist / w["track_scale"]),
+            "alive": w["alive"],
+            "hit": sum(w["hit"] * min(vz / w["hit_vz_scale"], w["hit_reward_cap"]) for vz in launch_vzs),
+            "arm_touch": w["arm_touch"] * n_arm_touches,
+            "radial": w["radial"] * sum(np.linalg.norm(p[:2]) for p in positions),
+            "horiz_vel": w["horiz_vel"] * sum(np.linalg.norm(v[:2]) for v in velocities),
+            "jerk": w["jerk"] * float(np.sum((action - self.prev_action) ** 2)),
+            "drop": w["drop"] * float(dropped),
         }
         return float(sum(terms.values())), terms
