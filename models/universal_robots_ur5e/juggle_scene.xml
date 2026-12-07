@@ -10,7 +10,7 @@
          gravcomp cancels that fraction of gravity on this body, acting as buoyancy
          (the fluid model adds drag but no buoyancy for this shape).
          Raise it toward 1 for a floatier balloon, lower it for a heavier one. -->
-    <body name="balloon 1" pos="-0.134 0.49 1.5" gravcomp="0.9">
+    <body name="balloon 1" pos="-0.134 0.49 1.5" gravcomp="0.8">
       <freejoint name="balloon 1"/>
       <!-- 12 cm radius, 12 g (rubber + air inside). Collisions use the full mass.
            fluidshape="ellipsoid" uses the more realistic fluid model for this shape.
