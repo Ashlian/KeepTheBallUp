@@ -29,7 +29,7 @@ ACTION_HIGH = np.array([ np.pi,  1.0,  1.0,   1.0,    1.0,    0.5])
 # Lower = smoother but slower to respond. Turning it on (from 1.0) adds the current targets
 # to the observation (6 values), so retrain that version from scratch.
 SINGLE_ACTION_SMOOTHING = 1.0
-MULTI_ACTION_SMOOTHING = 0.3
+MULTI_ACTION_SMOOTHING = 0.25
 
 # Balloon spawn (same as script.py)
 SPAWN_MIN_RADIUS, SPAWN_MAX_RADIUS = 0.2, 0.55
@@ -48,6 +48,17 @@ BALLOON_TOP_FALL_SPEED = 0.99  # m/s, fastest a balloon falls (air drag balances
                                # mass, or gravcomp. Net gravity comes from gravcomp automatically.
 TARGET_SWITCH_MARGIN = 0.3   # seconds: only switch target if another balloon will arrive at least
                              # this much sooner. Stops flip-flopping when two are nearly tied.
+TARGET_HOLD_AFTER_HIT = 0.12 # seconds: after the target balloon is hit, keep it as the target this
+                             # long before switching. Its landing spot is right above the paddle,
+                             # so `track` pays for a short follow-through instead of pulling the
+                             # paddle sideways toward the next balloon during the hit.
+                             # No effect with one balloon. 0 = off.
+FLIGHT_CHECK_DELAY = 0.4     # seconds after a balloon leaves the paddle before `spacing` and `edge`
+                             # judge where/when it will come down (sooner if it touches the paddle
+                             # again first). Right at the hit, spin (Magnus effect) still curves the
+                             # flight, so the landing prediction is off: measured median error in
+                             # distance from the base 0.22 m at the hit, 0.10 at 0.1 s, 0.05 at 0.3 s,
+                             # 0.03 at 0.4 s, 0.01 at 0.6 s.
 
 
 
@@ -79,10 +90,47 @@ TARGET_SWITCH_MARGIN = 0.3   # seconds: only switch target if another balloon wi
 #   track_flat     True: multiply `track` by how much the paddle faces up
 #                    (1 flat, 0.87 at 30 deg tilt, 0.5 at 60 deg, 0 on its side or flipped).
 #                    A small tilt to steer a balloon back costs little.
+#   track_precise  Extra, narrow tracking reward for the last moments before contact: per step,
+#                    while the target will reach paddle height within track_precise_window seconds.
+#                    = track_precise * exp(-distance / track_precise_scale), same aim point as
+#                    `track` and same paddle-flat factor if track_flat. `track` (0.5 m scale) gets
+#                    the paddle close; this pulls it to the center. Measured before adding it:
+#                    12% of contacts hit the rim (balloon center past the 0.14 m paddle edge),
+#                    and those launched outward (48% over 20 deg) and soft (57%); contacts on the
+#                    flat face all went straight up.
+#   track_precise_scale   meters; with 0.05: center 100%, 0.05 m 37%, 0.10 m 14%, rim ~5%
+#   track_precise_window  seconds before arrival when it is active (not while a balloon rests on
+#                    the paddle: arrival time 0 doesn't count)
 #   outward_launch_power  Hit reward cut for launching a balloon AWAY from the base:
 #                    hit reward x (vz / sqrt(vz^2 + outward_speed^2)) ** power.
 #                    Inward and sideways-around launches are not cut. 0 = off.
 #                    With 2: 15 deg outward -> 0.93x, 30 deg -> 0.75x, 45 deg -> 0.5x
+#   balloon_collision  Two balloons starting to touch: punish (once per collision).
+#                    A collision often leads to a drop ~2.5 s later; this makes the cost immediate.
+#   paddle_slide   Paddle moving sideways while a balloon is on it: punish, per m/s, once per
+#                    paddle contact (when the balloon leaves). A sideways paddle pushes the balloon
+#                    sideways. Moving between balloons is free. Measured on a model trained
+#                    without it: ~1.0 m/s per hit (fastest during the contact), so -0.3 costs
+#                    ~0.37 per hit against a ~0.65 hit reward. At -0.5 it cancelled almost the
+#                    whole hit reward, which risks the policy learning not to hit at all.
+#   spacing        Balloons arriving at paddle height too close together: punish, once per paddle
+#                    contact (hit or soft touch), judged FLIGHT_CHECK_DELAY after the balloon leaves
+#                    the paddle. Compares when that balloon will come back down with when each other
+#                    balloon will:
+#                    penalty = spacing * max(0, 1 - gap / spacing_target)
+#                    e.g. with 1.0 s: gap >= 1.0 s -> 0, 0.5 s -> half, both at once -> full.
+#                    Teaches hits that leave the arm time to reach the next balloon.
+#                    Measured before adding it: median gap after a hit ~1.6 s, 10% under 0.5 s.
+#   spacing_target seconds; gaps at least this long are not punished
+#   edge           Balloon sent to come down far from the base: punish, per meter past
+#                    edge_radius, once per paddle contact (predicted landing spot, judged
+#                    FLIGHT_CHECK_DELAY after the balloon leaves the paddle).
+#                    Past ~0.55 m the arm is nearly straight and can only tap the balloon:
+#                    soft contacts were 7-8% inside 0.55 m, 27% at 0.55-0.70 m, 38% beyond.
+#                    87% of drops were misses with the balloon ~0.97 m out (arm reach ~0.85 m);
+#                    the hit that sent it there aimed it ~0.71 m out, which -1.5 past 0.55 m
+#                    only charged ~0.24 for, against -5 and the lost future reward of a drop.
+#   edge_radius    meters from the base; landing spots inside this are not punished
 #   min_hit_vz     NOT IN USE
 #
 # Multi-ball notes: hit / arm_touch / radial / horiz_vel add up across all balloons (so the
@@ -104,7 +152,16 @@ SINGLE_REWARD = {
     "track_scale": 0.5,
     "track_landing": False,
     "track_flat": False,
+    "track_precise": 0.0,
+    "track_precise_scale": 0.05,
+    "track_precise_window": 0.5,
     "outward_launch_power": 0.0,
+    "balloon_collision": 0.0,   # one balloon: never happens
+    "paddle_slide": 0.0,
+    "spacing": 0.0,             # one balloon: nothing to space
+    "spacing_target": 1.0,
+    "edge": 0.0,
+    "edge_radius": 0.55,
     "min_hit_vz": 0.3,      # NOT IN USE
 }
 
@@ -123,7 +180,16 @@ MULTI_REWARD = {
     "track_scale": 0.5,
     "track_landing": True,
     "track_flat": True,
-    "outward_launch_power": 2.0,
+    "track_precise": 0.25,
+    "track_precise_scale": 0.05,
+    "track_precise_window": 0.8,
+    "outward_launch_power": 3.6,
+    "balloon_collision": -1.0,
+    "paddle_slide": -0.325,
+    "spacing": -0.3,
+    "spacing_target": 1.0,
+    "edge": -3.0,
+    "edge_radius": 0.45,
     "min_hit_vz": 0.3,      # NOT IN USE
 }
 
@@ -173,6 +239,13 @@ class JuggleEnv(gym.Env):
         self.prev_action = np.zeros(self.arm.n_joints)
         self.was_touching_paddle = np.zeros(self.n_balloons, dtype=bool)
         self.was_touching_body = np.zeros(self.n_balloons, dtype=bool)
+        self.was_touching_pairs = set()                    # (i, j) balloon pairs in contact
+        self.contact_slide = np.zeros(self.n_balloons)     # fastest paddle sideways speed this contact
+        self.hold_steps = 0                                # steps left in TARGET_HOLD_AFTER_HIT
+        self.hold_len = int(round(TARGET_HOLD_AFTER_HIT / (self.model.opt.timestep * FRAME_SKIP)))
+        # Pending `spacing` / `edge` checks: step number when each balloon's check is due, -1 = none
+        self.check_due = np.full(self.n_balloons, -1)
+        self.check_len = int(round(FLIGHT_CHECK_DELAY / (self.model.opt.timestep * FRAME_SKIP)))
 
     # ---------- Gymnasium API ----------
     def reset(self, *, seed=None, options=None):
@@ -186,6 +259,10 @@ class JuggleEnv(gym.Env):
         self.prev_action = np.zeros(self.arm.n_joints)
         self.was_touching_paddle[:] = False
         self.was_touching_body[:] = False
+        self.was_touching_pairs = set()
+        self.contact_slide[:] = 0.0
+        self.hold_steps = 0
+        self.check_due[:] = -1
         self.target = int(np.argmin(self._arrival_times()))  # no margin on a fresh start
         return self._get_obs(), {}
 
@@ -200,30 +277,62 @@ class JuggleEnv(gym.Env):
         launch_vzs = []    # one entry per hit this step: launch speed (m/s), used to scale the hit reward
         launch_outs = []   # matching outward speed (m/s, away from the base; 0 if inward)
         n_arm_touches = 0  # balloons that started touching any other part of the arm
+        n_collisions = 0   # balloon pairs that started touching each other
+        slides = []        # one entry per paddle contact that ended: fastest paddle sideways speed (m/s)
+        spacing_shorts = []  # per flight check done this step: how far short of spacing_target (0-1)
+        edge_excess = []     # per flight check done this step: meters its landing spot is past edge_radius
+        checks_on = bool(self.w["spacing"] or self.w["edge"])
+
+        def flight_check(i):  # judge balloon i's flight for `spacing` and `edge`, then clear it
+            self.check_due[i] = -1
+            if self.w["spacing"] and self.n_balloons > 1:
+                spacing_shorts.append(self._spacing_shortfall(i))
+            if self.w["edge"]:
+                edge_excess.append(max(0.0, np.linalg.norm(self._landing_xy(i)) - self.w["edge_radius"]))
+
         dropped = False
         for _ in range(FRAME_SKIP):
             mujoco.mj_step(self.model, self.data)
-            touching_paddle, touching_body, touching_floor = self._balloon_contacts()
+            touching_paddle, touching_body, touching_floor, touching_pairs = self._balloon_contacts()
+            if touching_paddle.any():
+                paddle_side_speed = np.linalg.norm(self.arm.ee_vel[:2])
             for i in range(self.n_balloons):
+                if touching_paddle[i]:
+                    if not self.was_touching_paddle[i]:
+                        self.contact_slide[i] = 0.0  # new contact
+                        if self.check_due[i] >= 0:   # back on the paddle before its check: judge it now
+                            flight_check(i)
+                    self.contact_slide[i] = max(self.contact_slide[i], paddle_side_speed)
                 # Hit = the moment paddle contact ends, if the balloon is launched upward fast enough.
                 # Checked at release (not first touch) because the balloon is still falling on contact.
                 if self.was_touching_paddle[i] and not touching_paddle[i]:
+                    slides.append(self.contact_slide[i])  # every contact, hit or not
+                    if checks_on:  # judge this flight a little later (see FLIGHT_CHECK_DELAY)
+                        self.check_due[i] = self.steps + self.check_len
                     vz = self.balloon_joints[i].qvel[2]
                     if vz > self.w["min_launch_vz"]:
                         launch_vzs.append(vz)
                         launch_outs.append(self._outward_speed(i))
+                        if i == self.target:  # follow through before switching (see TARGET_HOLD_AFTER_HIT)
+                            self.hold_steps = self.hold_len
                 # Arm touches count when contact starts, so one long touch counts once
                 if touching_body[i] and not self.was_touching_body[i]:
                     n_arm_touches += 1
+            n_collisions += len(touching_pairs - self.was_touching_pairs)  # counted when contact starts
             self.was_touching_paddle[:] = touching_paddle
             self.was_touching_body[:] = touching_body
+            self.was_touching_pairs = touching_pairs
             if touching_floor.any():  # any balloon on the floor ends the episode
                 dropped = True
                 break
 
         self.steps += 1
+        if not dropped:  # a drop has its own penalty; pending checks are dropped at reset
+            for i in np.where((self.check_due >= 0) & (self.check_due <= self.steps))[0]:
+                flight_check(i)
         self._update_target()  # before the reward and observation, so both use the same target
-        reward, reward_info = self._compute_reward(action, launch_vzs, launch_outs, n_arm_touches, dropped)
+        reward, reward_info = self._compute_reward(action, launch_vzs, launch_outs, n_arm_touches,
+                                                   n_collisions, slides, spacing_shorts, edge_excess, dropped)
         terminated = dropped
         truncated = self.max_episode_steps is not None and self.steps >= self.max_episode_steps
         self.prev_action = action
@@ -235,7 +344,8 @@ class JuggleEnv(gym.Env):
             "n_hits": len(launch_vzs),                       # hits this step (can be >1 with several balloons)
             "launch_vz": max(launch_vzs, default=0.0),       # fastest launch this step
             "arm_touch": n_arm_touches > 0,
-            "target": self.target,                           # balloon index being tracked
+            "n_collisions": n_collisions,                    # balloon-balloon collisions started this step
+            "target": self.target,                          # balloon index being tracked
             "reward_terms": reward_info,
         }
         return self._get_obs(), reward, terminated, truncated, info
@@ -272,12 +382,13 @@ class JuggleEnv(gym.Env):
             joint.qvel[:] = 0.0
 
     def _balloon_contacts(self):
-        """Per-balloon arrays (touching_paddle, touching_body, touching_floor) for this
-        physics step. "body" means any part of the arm other than the paddle.
-        Balloons touching each other count as none of these."""
+        """Contacts for this physics step: per-balloon arrays (touching_paddle, touching_body,
+        touching_floor), plus touching_pairs, a set of (i, j) balloon index pairs (i < j) that
+        touch each other. "body" means any part of the arm other than the paddle."""
         touching_paddle = np.zeros(self.n_balloons, dtype=bool)
         touching_body = np.zeros(self.n_balloons, dtype=bool)
         touching_floor = np.zeros(self.n_balloons, dtype=bool)
+        touching_pairs = set()
         for c in self.data.contact[:self.data.ncon]:
             for i, g in enumerate(self.balloon_geoms):
                 if g not in (c.geom1, c.geom2):
@@ -289,7 +400,10 @@ class JuggleEnv(gym.Env):
                     touching_paddle[i] = True
                 elif other in self.arm.geom_ids:
                     touching_body[i] = True
-        return touching_paddle, touching_body, touching_floor
+                elif other in self.balloon_geoms:
+                    j = self.balloon_geoms.index(other)
+                    touching_pairs.add((min(i, j), max(i, j)))
+        return touching_paddle, touching_body, touching_floor, touching_pairs
 
     def _balloon_pos(self, i=0):
         return self.balloon_joints[i].qpos[:3].copy()
@@ -380,6 +494,13 @@ class JuggleEnv(gym.Env):
             return 0.0
         return max(0.0, float(vel @ pos) / r)
 
+    def _spacing_shortfall(self, i):
+        """0 if balloon i will come back to paddle height at least spacing_target seconds apart
+        from every other balloon; up to 1 if it arrives at the same time as one of them."""
+        times = self._arrival_times()
+        gap = min(abs(times[i] - times[j]) for j in range(self.n_balloons) if j != i)
+        return max(0.0, 1.0 - gap / self.w["spacing_target"])
+
     def _paddle_up(self):
         """How much the paddle face points up: 1 flat, 0 on its side, -1 upside down."""
         return float(self.data.geom_xmat[self.paddle_geom][8])  # z part of the paddle's axis
@@ -390,7 +511,12 @@ class JuggleEnv(gym.Env):
 
         Using predicted arrival time (not "lowest" or "lowest falling") means a balloon
         that was only popped up a little stays the target, since it comes right back down,
-        while one that was launched high hands the target to the other balloon."""
+        while one that was launched high hands the target to the other balloon.
+
+        Right after the target is hit, it stays the target for TARGET_HOLD_AFTER_HIT."""
+        if self.hold_steps > 0:
+            self.hold_steps -= 1
+            return
         times = self._arrival_times()
         best = int(np.argmin(times))
         if best != self.target and times[best] < times[self.target] - TARGET_SWITCH_MARGIN:
@@ -431,9 +557,14 @@ class JuggleEnv(gym.Env):
         return np.concatenate(parts).astype(np.float32)
         # TODO later: LIDAR / camera observations
 
-    def _compute_reward(self, action, launch_vzs, launch_outs, n_arm_touches, dropped):
+    def _compute_reward(self, action, launch_vzs, launch_outs, n_arm_touches, n_collisions, slides,
+                        spacing_shorts, edge_excess, dropped):
         """launch_vzs: launch speed of each hit this step (empty list if no hits).
-        launch_outs: matching outward sideways speed of each hit (see _outward_speed)."""
+        launch_outs: matching outward sideways speed of each hit (see _outward_speed).
+        n_collisions: balloon-balloon collisions that started this step.
+        slides: fastest paddle sideways speed of each paddle contact that ended this step.
+        spacing_shorts: per flight check done this step, 0-1 (see _spacing_shortfall).
+        edge_excess: per flight check done this step, meters the landing spot is past edge_radius."""
         w = self.w  # SINGLE_REWARD or MULTI_REWARD
         positions = [self._balloon_pos(i) for i in range(self.n_balloons)]
         velocities = [self._balloon_vel(i) for i in range(self.n_balloons)]
@@ -446,9 +577,14 @@ class JuggleEnv(gym.Env):
         target = self._balloon_order()[0]
         aim = self._landing_xy(target) if w["track_landing"] else positions[target][:2]
         paddle_dist = np.linalg.norm(aim - self.arm.ee_pos[:2])
-        track = w["track"] * np.exp(-paddle_dist / w["track_scale"])
-        if w["track_flat"]:
-            track *= max(0.0, self._paddle_up())
+        flat = max(0.0, self._paddle_up()) if w["track_flat"] else 1.0
+        track = w["track"] * np.exp(-paddle_dist / w["track_scale"]) * flat
+        # Narrow version, only just before the target arrives (see track_precise in the legend)
+        track_precise = 0.0
+        if w["track_precise"]:
+            arrival = self._arrival_time(target)
+            if 0.0 < arrival <= w["track_precise_window"]:
+                track_precise = w["track_precise"] * np.exp(-paddle_dist / w["track_precise_scale"]) * flat
 
         def hit_reward(vz, out):
             # Harder hits earn more, up to the cap. Launching away from the base earns less.
@@ -458,9 +594,14 @@ class JuggleEnv(gym.Env):
 
         terms = {
             "track": track,
+            "track_precise": track_precise,
             "alive": w["alive"],
             "hit": sum(hit_reward(vz, out) for vz, out in zip(launch_vzs, launch_outs)),
             "arm_touch": w["arm_touch"] * n_arm_touches,
+            "balloon_collision": w["balloon_collision"] * n_collisions,
+            "paddle_slide": w["paddle_slide"] * float(sum(slides)),
+            "spacing": w["spacing"] * float(sum(spacing_shorts)),
+            "edge": w["edge"] * float(sum(edge_excess)),
             "radial": w["radial"] * sum(np.linalg.norm(p[:2]) for p in positions),
             "horiz_vel": w["horiz_vel"] * sum(np.linalg.norm(v[:2]) for v in velocities),
             "jerk": w["jerk"] * float(np.sum((action - self.prev_action) ** 2)),

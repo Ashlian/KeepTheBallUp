@@ -25,4 +25,14 @@
             fluidshape="ellipsoid" solref="0.02 0.09" solmix="1000"/>
     </body>
   </worldbody>
+
+  <!-- Balloon-on-balloon contact: soft and not bouncy. Without this, two balloons used the
+       bouncy paddle settings and kept ~100% of their speed when they hit each other, which
+       sent both flying. A <pair> replaces the normal contact for these two geoms only, so
+       paddle and floor bounces don't change. dampratio (2nd solref number) vs. speed kept:
+       none (old) ~1.0, 0.3 -> 0.49, 0.6 -> 0.26, 1.0 -> 0.14.
+       With more balloons, add one <pair> line per pair (1-2, 1-3, 2-3, ...). -->
+  <contact>
+    <pair geom1="balloon 1" geom2="balloon 2" solref="0.02 1"/>
+  </contact>
 </mujoco>
