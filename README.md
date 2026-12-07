@@ -17,9 +17,12 @@ The two models are separate. You cannot use one in place of the other, because t
 
 - **Physics.** The balloons are light spheres with air drag (MuJoCo's fluid model) and partial gravity compensation, which acts as buoyancy. They fall slowly and bounce off the paddle. A flat round paddle (0.14 m radius) is bolted to the arm's tool flange.
 - **Control.** The policy runs at 50 Hz. Each step, it outputs 6 values in [-1, 1], one per joint. The environment maps each value to a joint angle around the arm's home pose, and the position servos drive the joints there.
-- **Observation.** The policy sees the joint angles and speeds, the paddle position and speed, and the position and velocity of each balloon (also relative to the paddle). In the multi-ball version, the balloon that the arm must hit next is always listed first.
+- **Observation.** The policy sees the joint angles and speeds, the paddle position and speed, and the position and velocity of each balloon (also relative to the paddle). The multi-ball version also sees each balloon's spin, its predicted arrival time and its predicted landing spot. In the multi-ball version, the balloon that the arm must hit next is always listed first.
 - **Episode.** An episode ends when any balloon touches the floor, or after 30 s (1500 steps) during training.
-- **Training.** `train.py` runs 8 simulations in parallel. Every 10 iterations, it tests the policy on 20 fixed episodes and keeps the best version in memory. When training stops (at the end, or when you press Ctrl+C), it saves that best version, not only the last one.
+- **Training.** `train.py` runs 8 simulations in parallel. Every 10 iterations, it tests the policy on 20 fixed episodes and keeps the best version in memory. When training stops, it saves that best version, not only the last one. Training stops in one of three ways:
+  - It reaches `TOTAL_TIMESTEPS` (6M steps, about 733 iterations).
+  - You press Ctrl+C.
+  - **Early stop:** 30 tests in a row (300 iterations) find no new best version. This can only happen after the first 250 iterations of a run (`STOP_AFTER_NO_BEST`, `MIN_ITERATIONS` in `train.py`).
 
 ### Files
 
@@ -39,7 +42,7 @@ The project was developed with Python 3.14 on macOS.
 
 ```bash
 git clone https://github.com/Ashlian/KeepTheBallUp.git
-cd BallJuggle
+cd KeepTheBallUp
 python3 -m pip install -r requirements.txt
 python3 -m pip install tensorboard   # optional: training graphs in runs/
 ```
@@ -83,14 +86,16 @@ During training, the progress table shows these rows:
 
 - `ep_len_mean`: average episode length in steps (1500 = full 30 s).
 - `hits_mean`: average hits per episode, over the last 100 episodes.
-- `full_ep_rate`: share of the last 100 episodes that lasted the full 30 s without a drop (0 to 1). This is the main success measure.
+- `full_ep_rate`: share of the last 100 episodes that lasted the full 30 s without a drop (0 to 1).
+- `full_ep_rate_normal`: the same, but only for episodes with a normal start. In multi-ball training, some episodes begin from a hard start (see [Hard starts](#hard-starts-multi-ball-training-only)), and few of those last 30 s. So `full_ep_rate` reads low for multi ball, and `full_ep_rate_normal` is the row to compare with older runs. For single ball, the two rows are the same.
 
-Lines that start with `[best model]` show the result of each test and tell you when a new best policy was found. Training actions include random exploration noise, so these numbers are a little lower than what you see with `--watch`.
+Lines that start with `[best model]` show the result of each test and tell you when a new best policy was found. These tests always use normal starts, so they are the fairest measure of progress. Training actions include random exploration noise, so the table numbers are a little lower than what you see with `--watch`.
 
 ### After you change something
 
 - If you change a reward setting, retrain that version. The saved model does not store the reward settings.
-- If you add a balloon to `juggle_scene_multi.xml`, or turn action smoothing on or off, the observation size changes. You must then train that version from scratch (`--continue` will not work).
+- If you add a balloon to `juggle_scene_multi.xml`, turn action smoothing on or off, or turn the extra observation (`MULTI_EXTRA_OBS`, `SINGLE_EXTRA_OBS`) on or off, the observation size changes. You must then train that version from scratch. `--continue` and `--watch` stop with an error message if the saved model does not match. Copy the old `.zip` to a different name first if you want to keep it.
+- A change to the hard-start rate (`MULTI_HARD_START_PROB`) does not change the observation, so `--continue` still works.
 
 ## Reward system: single ball
 
@@ -139,9 +144,31 @@ The multi-ball version uses its own settings in `MULTI_REWARD`. A change to one 
 | Balloon buoyancy (`gravcomp`) | 0.8 | 0.9 | Floatier balloons fall slower, which gives the arm more time. |
 | Target balloon | always the one balloon | the balloon predicted to come down to paddle height first | See "Target selection" below. |
 | Action smoothing | off (1.0) | 0.25 | Each step, the joint targets move only 25% of the way to the requested targets. Fast back-and-forth jitter cancels out. The current targets are added to the observation (6 values). |
+| Extra observation | off | on (`MULTI_EXTRA_OBS`) | 6 more values per balloon. See "Extra observation" below. |
+| Observation size | 27 | 54 | 18 arm values, 6 smoothing targets, and 15 values for each balloon. |
+| Hard starts | none | 20% of training episodes | See "Hard starts" below. |
 | `GAMMA` | 0.99 | 0.995 | The policy plans about 4 s ahead. A bad hit often causes a drop 1 to 4 s later, and 0.99 counted that drop too little. |
 
 **Target selection.** The environment predicts, for each balloon, the time until it comes down to paddle height. This prediction includes air drag. The balloon that arrives first is the "target". The tracking rewards follow the target, and the target is first in the observation. To prevent fast switching between two balloons that arrive at almost the same time, the target changes only if another balloon will arrive at least 0.3 s sooner. After the arm hits the target, the target stays the same for 0.12 s, so the paddle follows through instead of moving sideways during the hit.
+
+**Extra observation.** A hit makes a balloon spin (median 1.8 rad/s). In the air model, a spinning balloon curves (Magnus effect): a spin of 5 rad/s moved a 2.5 m/s launch by 0.38 m. Before this change, the policy could not see the spin. Now it gets 6 more values for each balloon:
+- the spin, in world axes (3 values)
+- the predicted time until the balloon comes down to paddle height (1 value)
+- the predicted landing spot, relative to the paddle (2 values)
+
+The rewards already used the arrival time and the landing spot. This change gives the same information to the policy.
+
+### Hard starts (multi-ball training only)
+
+After a bad contact (on the rim, or too soft), most episodes dropped a balloon within 4 s. But bad contacts were rare (about 7%), so the policy had little practice in recovery. Now 20% of training episodes (`MULTI_HARD_START_PROB`) start in the middle of a difficult situation:
+
+- The arm starts at a random pose, up to 30% of each joint's range away from home.
+- Both balloons are already in flight, 1.0 to 2.2 m high and 0.2 to 0.65 m from the base.
+- Each balloon has up to 0.6 m/s sideways speed and up to 5 rad/s spin.
+- The two balloons come down only 0.3 to 1.0 s apart. The first one arrives no sooner than 0.7 s, so the arm has time to react.
+- Both balloons land within 0.8 m of the base, which the arm can reach.
+
+The environment makes random positions until one meets all these conditions (up to 200 tries). If none does, the episode starts normally. Only the training environments in `train.py` use hard starts (`JuggleEnv(hard_starts=True)`). The best-model tests, `--watch` and `script.py` always use normal starts. All ranges are in the `HARD_*` settings at the top of `juggle_env.py`.
 
 **Changes to existing reward terms**
 
@@ -163,10 +190,13 @@ The multi-ball version uses its own settings in `MULTI_REWARD`. A change to one 
 | `outward_launch_power` | 3.6 | Each hit | Reduces the hit reward when the balloon goes away from the arm's base: `× (vz / √(vz² + outward_speed²))^3.6`. Straight-up and inward hits are not reduced. |
 | `balloon_collision` | -1.0 | Each time the two balloons start to touch | A collision often causes a drop about 2.5 s later. This term makes the cost immediate. |
 | `paddle_slide` | -0.325 × speed | Once per paddle contact | Penalizes the paddle's fastest sideways speed (m/s) while a balloon is on it. A sideways paddle pushes the balloon sideways. Movement between balloons is free. |
-| `spacing` | up to -0.3 | Once per paddle contact | Penalizes a hit that makes the two balloons come down less than 1.0 s apart: `-0.3 × max(0, 1 - gap / 1.0 s)`. This gives the arm time to reach the next balloon. |
+| `spacing` | up to -1.0 | Once per paddle contact | Penalizes a hit that makes the two balloons come down less than 1.0 s apart: `-1.0 × max(0, 1 - gap / 1.0 s)`. This gives the arm time to reach the next balloon. |
 | `edge` | -3.0 per meter | Once per paddle contact | Penalizes a hit that sends a balloon to land more than 0.45 m from the base. Past about 0.55 m the arm is almost straight and can only tap the balloon. Most drops were misses at about 0.97 m, where the arm cannot reach (reach is about 0.85 m). |
+| `separation` | up to -0.5 | Once per paddle contact | Penalizes a hit that makes the two balloons land less than 0.35 m apart: `-0.5 × max(0, 1 - distance / 0.35 m)`. A balloon hit straight up from the spot where the other balloon is about to land flies up through it. This term gives each balloon its own "lane", like a juggler does. |
 
-`spacing` and `edge` are judged 0.4 s **after** the balloon leaves the paddle (`FLIGHT_CHECK_DELAY`), or earlier if it touches the paddle again first. A hit makes the balloon spin, and the spin curves its flight (Magnus effect). Directly after the hit, the landing prediction is wrong by about 0.22 m. After 0.4 s, the error is about 0.03 m.
+**Why `separation` was added.** The `edge` term pulls both balloons toward the center. After it was added, landing spots closer than 0.3 m increased from 15% to 32% of contacts, and collisions in the air doubled (1.5 to 3.1 per minute). With `separation` (and `spacing` raised from -0.3 to -1.0), collisions fell to 2.0 per minute, and drops with a collision in the 4 s before fell from 33% to 24%.
+
+`spacing`, `edge` and `separation` are judged 0.4 s **after** the balloon leaves the paddle (`FLIGHT_CHECK_DELAY`), or earlier if it touches the paddle again first. A hit makes the balloon spin, and the spin curves its flight (Magnus effect). Directly after the hit, the landing prediction is wrong by about 0.22 m. After 0.4 s, the error is about 0.03 m.
 
 ## Future plan: camera-based balloon detection (single ball)
 

@@ -31,6 +31,33 @@ ACTION_HIGH = np.array([ np.pi,  1.0,  1.0,   1.0,    1.0,    0.5])
 SINGLE_ACTION_SMOOTHING = 1.0
 MULTI_ACTION_SMOOTHING = 0.25
 
+# Extra observation per balloon (6 values): its spin (3, world axes), predicted time until it
+# reaches paddle height (1), and predicted landing spot relative to the paddle (2, x/y).
+# Why: hits leave balloons spinning (median 1.8 rad/s) and the air model's Magnus effect curves
+# spinning balloons (5 rad/s moved a 2.5 m/s launch 0.38 m), which the policy couldn't see.
+# The rewards already use arrival time and landing spot; this hands them to the policy too.
+# Turning it on or off changes the observation size (multi: 42 -> 54), so retrain from scratch.
+SINGLE_EXTRA_OBS = False
+MULTI_EXTRA_OBS = True
+
+# Hard starts: share of TRAINING episodes that start mid-juggle from a difficult position,
+# so the policy practices recovering (after a bad contact, 83% of episodes dropped within 4 s,
+# and bad contacts were too rare (~7%) to learn from). Only used with JuggleEnv(hard_starts=True),
+# which train.py's training envs set. Best-model tests, --watch and script.py use normal starts.
+SINGLE_HARD_START_PROB = 0.0
+MULTI_HARD_START_PROB = 0.2
+# What a hard start looks like (random within these ranges; resampled until all conditions hold):
+HARD_RADIUS = (0.2, 0.65)        # m from the base, balloon start position
+HARD_Z = (1.0, 2.2)              # m, balloon start height
+HARD_SIDE_SPEED = (0.0, 0.6)     # m/s sideways, random direction
+HARD_VZ = (-0.8, 2.0)            # m/s up (negative = already falling)
+HARD_SPIN = (0.0, 5.0)           # rad/s, random axis
+HARD_FIRST_ARRIVAL = 0.7         # s, the first balloon reaches paddle height no sooner than this
+HARD_ARRIVAL_GAP = (0.3, 1.0)    # s between the two balloons' arrivals (short = rushed)
+HARD_MAX_LANDING_RADIUS = 0.8    # m, both land within reach
+HARD_ARM_ACTION = 0.3            # arm starts at a random pose, each joint up to this much of its
+                                 # action range away from home (pan: up to ~0.94 rad)
+
 # Balloon spawn (same as script.py)
 SPAWN_MIN_RADIUS, SPAWN_MAX_RADIUS = 0.2, 0.55
 SPAWN_MIN_Z, SPAWN_MAX_Z = 1.5, 2.25
@@ -131,6 +158,18 @@ FLIGHT_CHECK_DELAY = 0.4     # seconds after a balloon leaves the paddle before 
 #                    the hit that sent it there aimed it ~0.71 m out, which -1.5 past 0.55 m
 #                    only charged ~0.24 for, against -5 and the lost future reward of a drop.
 #   edge_radius    meters from the base; landing spots inside this are not punished
+#   separation     Two balloons sent to come down too close together: punish, once per paddle
+#                    contact, judged with `spacing` and `edge`. Compares this balloon's predicted
+#                    landing spot with each other balloon's:
+#                    penalty = separation * max(0, 1 - distance / separation_target)
+#                    A balloon hit straight up from where the other one is about to land flies up
+#                    through it. After `edge` -3.0 past 0.45 m pulled balloons to the center,
+#                    landing spots closer than 0.3 m went from 15% to 32% of contacts, collisions
+#                    from 1.5 to 3.1 per minute (in the air, ~1.55 m up), and drops with a
+#                    collision in the 4 s before from 15% to 33%. Gives the two balloons
+#                    separate lanes, like a juggler.
+#   separation_target  meters between landing spots; at least this far apart is not punished.
+#                    Balloon diameter is 0.16 m; the paddle's 0.28 m.
 #   min_hit_vz     NOT IN USE
 #
 # Multi-ball notes: hit / arm_touch / radial / horiz_vel add up across all balloons (so the
@@ -162,6 +201,8 @@ SINGLE_REWARD = {
     "spacing_target": 1.0,
     "edge": 0.0,
     "edge_radius": 0.55,
+    "separation": 0.0,          # one balloon: nothing to separate
+    "separation_target": 0.35,
     "min_hit_vz": 0.3,      # NOT IN USE
 }
 
@@ -186,10 +227,12 @@ MULTI_REWARD = {
     "outward_launch_power": 3.6,
     "balloon_collision": -1.0,
     "paddle_slide": -0.325,
-    "spacing": -0.3,
+    "spacing": -1.0,
     "spacing_target": 1.0,
     "edge": -3.0,
     "edge_radius": 0.45,
+    "separation": -0.5,
+    "separation_target": 0.35,
     "min_hit_vz": 0.3,      # NOT IN USE
 }
 
@@ -198,14 +241,18 @@ class JuggleEnv(gym.Env):
     metadata = {"render_modes": ["human"], "render_fps": 50}
 
     def __init__(self, render_mode: str | None = None, max_episode_steps: int | None = MAX_EPISODE_STEPS,
-                 multi: bool = False):
+                 multi: bool = False, hard_starts: bool = False):
         """max_episode_steps: end the episode after this many steps even if the balloons are
         still up. None = no limit, the episode only ends when a balloon hits the floor.
-        multi: False = one red balloon, True = every balloon in juggle_scene_multi.xml."""
+        multi: False = one red balloon, True = every balloon in juggle_scene_multi.xml.
+        hard_starts: True = some episodes start from a difficult position (training only,
+        see MULTI_HARD_START_PROB)."""
         self.max_episode_steps = max_episode_steps
         self.multi = multi
         self.w = MULTI_REWARD if multi else SINGLE_REWARD   # this version's reward settings
         self.smoothing = MULTI_ACTION_SMOOTHING if multi else SINGLE_ACTION_SMOOTHING
+        self.extra_obs = MULTI_EXTRA_OBS if multi else SINGLE_EXTRA_OBS
+        self.hard_start_prob = (MULTI_HARD_START_PROB if multi else SINGLE_HARD_START_PROB) if hard_starts else 0.0
         self.model = mujoco.MjModel.from_xml_path(MULTI_MODEL_PATH if multi else SINGLE_MODEL_PATH)
         self.data = mujoco.MjData(self.model)
         self.arm = UR5eArm(self.model, self.data)
@@ -218,6 +265,7 @@ class JuggleEnv(gym.Env):
         )
         self.balloon_joints = [self.data.joint(self.model.body(n).jntadr[0]) for n in names]
         self.balloon_geoms = [int(self.model.body(n).geomadr[0]) for n in names]
+        self.balloon_bodies = [self.model.body(n).id for n in names]
         self.n_balloons = len(names)
         # Net downward gravity on each balloon: gravcomp cancels that fraction of gravity
         self.balloon_g = [
@@ -225,6 +273,7 @@ class JuggleEnv(gym.Env):
             for n in names
         ]
         self.target = 0   # index of the balloon to hit next; set properly in reset()
+        self.is_hard_start = False   # set in reset()
         self.floor_geom = self.model.geom("floor").id
         self.paddle_geom = self.model.geom("paddle").id
 
@@ -251,8 +300,12 @@ class JuggleEnv(gym.Env):
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)  # seeds self.np_random
         mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
-        self.arm.reset_to_home(noise=0.05, rng=self.np_random)
-        self._spawn_balloons()
+        hard = self.hard_start_prob > 0 and self.np_random.random() < self.hard_start_prob
+        if not (hard and self._hard_start()):   # falls back to a normal start if no valid one was found
+            hard = False
+            mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
+            self.arm.reset_to_home(noise=0.05, rng=self.np_random)
+            self._spawn_balloons()
         mujoco.mj_forward(self.model, self.data)
 
         self.steps = 0
@@ -264,7 +317,8 @@ class JuggleEnv(gym.Env):
         self.hold_steps = 0
         self.check_due[:] = -1
         self.target = int(np.argmin(self._arrival_times()))  # no margin on a fresh start
-        return self._get_obs(), {}
+        self.is_hard_start = hard
+        return self._get_obs(), {"hard_start": hard}
 
     def step(self, action):
         action = np.asarray(action, dtype=np.float64)
@@ -281,14 +335,17 @@ class JuggleEnv(gym.Env):
         slides = []        # one entry per paddle contact that ended: fastest paddle sideways speed (m/s)
         spacing_shorts = []  # per flight check done this step: how far short of spacing_target (0-1)
         edge_excess = []     # per flight check done this step: meters its landing spot is past edge_radius
-        checks_on = bool(self.w["spacing"] or self.w["edge"])
+        separation_shorts = []  # per flight check done this step: how far short of separation_target (0-1)
+        checks_on = bool(self.w["spacing"] or self.w["edge"] or self.w["separation"])
 
-        def flight_check(i):  # judge balloon i's flight for `spacing` and `edge`, then clear it
+        def flight_check(i):  # judge balloon i's flight for `spacing`, `edge`, `separation`, then clear it
             self.check_due[i] = -1
             if self.w["spacing"] and self.n_balloons > 1:
                 spacing_shorts.append(self._spacing_shortfall(i))
             if self.w["edge"]:
                 edge_excess.append(max(0.0, np.linalg.norm(self._landing_xy(i)) - self.w["edge_radius"]))
+            if self.w["separation"] and self.n_balloons > 1:
+                separation_shorts.append(self._separation_shortfall(i))
 
         dropped = False
         for _ in range(FRAME_SKIP):
@@ -332,7 +389,8 @@ class JuggleEnv(gym.Env):
                 flight_check(i)
         self._update_target()  # before the reward and observation, so both use the same target
         reward, reward_info = self._compute_reward(action, launch_vzs, launch_outs, n_arm_touches,
-                                                   n_collisions, slides, spacing_shorts, edge_excess, dropped)
+                                                   n_collisions, slides, spacing_shorts, edge_excess,
+                                                   separation_shorts, dropped)
         terminated = dropped
         truncated = self.max_episode_steps is not None and self.steps >= self.max_episode_steps
         self.prev_action = action
@@ -346,6 +404,7 @@ class JuggleEnv(gym.Env):
             "arm_touch": n_arm_touches > 0,
             "n_collisions": n_collisions,                    # balloon-balloon collisions started this step
             "target": self.target,                          # balloon index being tracked
+            "hard_start": self.is_hard_start,               # this episode began from a hard start
             "reward_terms": reward_info,
         }
         return self._get_obs(), reward, terminated, truncated, info
@@ -381,6 +440,50 @@ class JuggleEnv(gym.Env):
             joint.qpos[3:] = [1, 0, 0, 0]
             joint.qvel[:] = 0.0
 
+    def _hard_start(self, tries=200):
+        """Set up a difficult mid-juggle position (see HARD_* settings): the arm at a random pose,
+        balloons in flight with sideways speed and spin, arriving close together.
+        Returns False if no position meeting all conditions was found (caller uses a normal start)."""
+        rng = self.np_random
+        for _ in range(tries):
+            # Arm: random pose around home, motors aimed at it, standing still
+            q = self.arm.targets_from_action(rng.uniform(-HARD_ARM_ACTION, HARD_ARM_ACTION, self.arm.n_joints),
+                                             ACTION_LOW, ACTION_HIGH)
+            self.data.qpos[self.arm.qpos_idx] = q
+            self.data.qvel[self.arm.qvel_idx] = 0.0
+            self.arm.set_targets(q)
+            # Balloons: in flight, with sideways speed and spin
+            for joint in self.balloon_joints:
+                theta = rng.uniform(0, 2 * np.pi)
+                r = np.sqrt(rng.uniform(HARD_RADIUS[0] ** 2, HARD_RADIUS[1] ** 2))
+                joint.qpos[:3] = [r * np.cos(theta), r * np.sin(theta), rng.uniform(*HARD_Z)]
+                joint.qpos[3:] = [1, 0, 0, 0]   # upright, so local spin axes = world axes
+                phi = rng.uniform(0, 2 * np.pi)
+                side = rng.uniform(*HARD_SIDE_SPEED)
+                axis = rng.normal(size=3)
+                joint.qvel[:3] = [side * np.cos(phi), side * np.sin(phi), rng.uniform(*HARD_VZ)]
+                joint.qvel[3:] = axis / np.linalg.norm(axis) * rng.uniform(*HARD_SPIN)
+            # Conditions: arrivals close together but not instant, both landing within reach,
+            # balloons apart, nothing touching anything yet
+            times = np.sort(self._arrival_times())
+            if times[0] < HARD_FIRST_ARRIVAL:
+                continue
+            if self.n_balloons > 1 and not np.all((np.diff(times) >= HARD_ARRIVAL_GAP[0]) &
+                                                  (np.diff(times) <= HARD_ARRIVAL_GAP[1])):
+                continue
+            if any(np.linalg.norm(self._landing_xy(i)) > HARD_MAX_LANDING_RADIUS for i in range(self.n_balloons)):
+                continue
+            pos = [self._balloon_pos(i) for i in range(self.n_balloons)]
+            if any(np.linalg.norm(pos[a] - pos[b]) < SPAWN_MIN_SEPARATION
+                   for a in range(self.n_balloons) for b in range(a + 1, self.n_balloons)):
+                continue
+            mujoco.mj_forward(self.model, self.data)
+            if any(self.floor_geom in (c.geom1, c.geom2) or c.geom1 in self.balloon_geoms or c.geom2 in self.balloon_geoms
+                   for c in self.data.contact[:self.data.ncon]):
+                continue
+            return True
+        return False
+
     def _balloon_contacts(self):
         """Contacts for this physics step: per-balloon arrays (touching_paddle, touching_body,
         touching_floor), plus touching_pairs, a set of (i, j) balloon index pairs (i < j) that
@@ -410,6 +513,11 @@ class JuggleEnv(gym.Env):
 
     def _balloon_vel(self, i=0):
         return self.balloon_joints[i].qvel[:3].copy()
+
+    def _balloon_spin(self, i=0):
+        """Angular velocity (rad/s) in world axes. MuJoCo stores a free joint's in the body's
+        own axes, so rotate it by the body's orientation."""
+        return self.data.xmat[self.balloon_bodies[i]].reshape(3, 3) @ self.balloon_joints[i].qvel[3:6]
 
     def _arrival_time(self, i):
         """Predicted seconds until balloon i comes down to paddle height (HIT_Z).
@@ -494,6 +602,13 @@ class JuggleEnv(gym.Env):
             return 0.0
         return max(0.0, float(vel @ pos) / r)
 
+    def _separation_shortfall(self, i):
+        """0 if balloon i's predicted landing spot is at least separation_target from every other
+        balloon's; up to 1 if they would come down in the same spot."""
+        mine = self._landing_xy(i)
+        dist = min(np.linalg.norm(mine - self._landing_xy(j)) for j in range(self.n_balloons) if j != i)
+        return max(0.0, 1.0 - dist / self.w["separation_target"])
+
     def _spacing_shortfall(self, i):
         """0 if balloon i will come back to paddle height at least spacing_target seconds apart
         from every other balloon; up to 1 if it arrives at the same time as one of them."""
@@ -554,17 +669,24 @@ class JuggleEnv(gym.Env):
                 self._balloon_vel(i), # 3
                 balloon - ee,         # 3  where the balloon is relative to the hand
             ]
+            if self.extra_obs:        # +6, see MULTI_EXTRA_OBS
+                parts += [
+                    self._balloon_spin(i),               # 3  spin, world axes
+                    [self._arrival_time(i)],             # 1  seconds until it reaches paddle height
+                    self._landing_xy(i) - ee[:2],        # 2  predicted landing spot relative to the paddle
+                ]
         return np.concatenate(parts).astype(np.float32)
         # TODO later: LIDAR / camera observations
 
     def _compute_reward(self, action, launch_vzs, launch_outs, n_arm_touches, n_collisions, slides,
-                        spacing_shorts, edge_excess, dropped):
+                        spacing_shorts, edge_excess, separation_shorts, dropped):
         """launch_vzs: launch speed of each hit this step (empty list if no hits).
         launch_outs: matching outward sideways speed of each hit (see _outward_speed).
         n_collisions: balloon-balloon collisions that started this step.
         slides: fastest paddle sideways speed of each paddle contact that ended this step.
         spacing_shorts: per flight check done this step, 0-1 (see _spacing_shortfall).
-        edge_excess: per flight check done this step, meters the landing spot is past edge_radius."""
+        edge_excess: per flight check done this step, meters the landing spot is past edge_radius.
+        separation_shorts: per flight check done this step, 0-1 (see _separation_shortfall)."""
         w = self.w  # SINGLE_REWARD or MULTI_REWARD
         positions = [self._balloon_pos(i) for i in range(self.n_balloons)]
         velocities = [self._balloon_vel(i) for i in range(self.n_balloons)]
@@ -602,6 +724,7 @@ class JuggleEnv(gym.Env):
             "paddle_slide": w["paddle_slide"] * float(sum(slides)),
             "spacing": w["spacing"] * float(sum(spacing_shorts)),
             "edge": w["edge"] * float(sum(edge_excess)),
+            "separation": w["separation"] * float(sum(separation_shorts)),
             "radial": w["radial"] * sum(np.linalg.norm(p[:2]) for p in positions),
             "horiz_vel": w["horiz_vel"] * sum(np.linalg.norm(v[:2]) for v in velocities),
             "jerk": w["jerk"] * float(np.sum((action - self.prev_action) ** 2)),

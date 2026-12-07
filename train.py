@@ -11,7 +11,8 @@ The two models are separate and can't be swapped (the multi one sees more balloo
 
 Training saves the BEST version it found, not just the last one: every EVAL_EVERY iterations
 it tests the policy (see BestModelKeeper) and keeps the best in memory. Stop any time with
-Ctrl+C; that best version is what gets saved.
+Ctrl+C; that best version is what gets saved. Training also stops by itself once the tests
+stop finding a better version (STOP_AFTER_NO_BEST, after at least MIN_ITERATIONS).
 """
 import copy
 import importlib.util
@@ -37,6 +38,11 @@ TOTAL_TIMESTEPS = 6_000_000
 EVAL_EVERY = 10       # iterations between tests (1 iteration = 8 envs x 1024 steps)
 EVAL_EPISODES = 20    # episodes per test, no exploration noise
 EVAL_SEED = 1000      # test episodes start from the same balloon positions every time
+# Automatic early stop: end the run (saving the best version) once this many tests in a row
+# found no new best, i.e. training has leveled off. Not before MIN_ITERATIONS iterations of the
+# run, since a reward change takes a few hundred small updates to show. None = never stop early.
+STOP_AFTER_NO_BEST = 10   # tests (10 tests x EVAL_EVERY 10 = 100 iterations)
+MIN_ITERATIONS = 250      # ~2M steps
 
 # Limit on how much one update may change the policy. PPO measures the change (approx_kl)
 # during each update and stops that update early once it passes 1.5 x this value.
@@ -48,7 +54,7 @@ TARGET_KL = 0.02
 # 3e-4 gave approx_kl ~0.058 and clip_fraction ~0.42 every iteration, about 3x a stable PPO
 # update, and TARGET_KL then stopped every update early. 1e-4 gave ~0.02 and ~0.21.
 # Applies to new models and to --continue. A brand-new model learns faster at 3e-4.
-LEARNING_RATE = 1e-4
+LEARNING_RATE = 3e-4
 
 # How far ahead the policy plans: reward k steps away counts gamma^k. It looks ~1/(1-gamma) steps
 # ahead: 0.99 -> 100 steps (2 s), 0.995 -> 200 steps (4 s).
@@ -80,18 +86,23 @@ class FilteredTerminalOutput(HumanOutputFormat):
 
 
 class EpisodeStatsLogger(BaseCallback):
-    """Adds two rows to the progress table, over the last 100 finished episodes
+    """Adds rows to the progress table, over the last 100 finished episodes
     (the same window SB3 uses for ep_len_mean):
       hits_mean     hits per episode
       full_ep_rate  share of episodes that reached the time limit (MAX_EPISODE_STEPS)
                     without a drop, 0-1. E.g. 0.85 = 85 of the last 100 went the full 30 s.
-    Training actions include random exploration noise, so both read a bit lower than
+                    Includes hard-start episodes (see MULTI_HARD_START_PROB), so it reads low.
+      full_ep_rate_normal  the same, over the last 100 episodes that began from a NORMAL start
+                    only. Comparable with runs before hard starts existed. Shown once at least
+                    one normal-start episode has finished.
+    Training actions include random exploration noise, so these read a bit lower than
     what you see with --watch."""
 
     def __init__(self):
         super().__init__()
         self.recent_hits = deque(maxlen=100)   # hits in each of the last 100 finished episodes
         self.recent_full = deque(maxlen=100)   # True if that episode reached the time limit
+        self.recent_full_normal = deque(maxlen=100)   # same, normal-start episodes only
         self.ep_hits = None                    # running count per parallel env
 
     def _on_training_start(self):
@@ -104,13 +115,18 @@ class EpisodeStatsLogger(BaseCallback):
                 self.recent_hits.append(self.ep_hits[i])
                 self.ep_hits[i] = 0
                 # SB3 sets this when the episode ended at the time limit, not by a drop
-                self.recent_full.append(bool(info.get("TimeLimit.truncated", False)))
+                full = bool(info.get("TimeLimit.truncated", False))
+                self.recent_full.append(full)
+                if not info.get("hard_start", False):  # info of the last step of that episode
+                    self.recent_full_normal.append(full)
         return True
 
     def _on_rollout_end(self):
         if self.recent_hits:
             self.logger.record("rollout/hits_mean", float(np.mean(self.recent_hits)))
             self.logger.record("rollout/full_ep_rate", float(np.mean(self.recent_full)))
+        if self.recent_full_normal:
+            self.logger.record("rollout/full_ep_rate_normal", float(np.mean(self.recent_full_normal)))
 
 
 class BestModelKeeper(BaseCallback):
@@ -122,16 +138,24 @@ class BestModelKeeper(BaseCallback):
       2nd (tie-break): average episode length
     Better than the best so far -> copy the policy (and optimizer) weights into memory.
     The model as it was at the start of the run is tested first, so a run never ends up
-    saving something worse than what it started from. Call finish() before saving."""
+    saving something worse than what it started from. Call finish() before saving.
 
-    def __init__(self, eval_every=EVAL_EVERY, n_episodes=EVAL_EPISODES):
+    Also stops training early once STOP_AFTER_NO_BEST tests in a row found no new best
+    (only after MIN_ITERATIONS iterations of this run)."""
+
+    def __init__(self, eval_every=EVAL_EVERY, n_episodes=EVAL_EPISODES,
+                 stop_after=STOP_AFTER_NO_BEST, min_iterations=MIN_ITERATIONS):
         super().__init__()
         self.eval_every = eval_every
         self.n_episodes = n_episodes
+        self.stop_after = stop_after
+        self.min_iterations = min_iterations
         self.rollouts = 0
         self.best_score = None
         self.best_state = None
         self.best_label = ""
+        self.tests_since_best = 0
+        self.stop_now = False
 
     def _on_training_start(self):
         self.envs = [JuggleEnv(multi=MULTI) for _ in range(self.n_episodes)]
@@ -140,10 +164,16 @@ class BestModelKeeper(BaseCallback):
     def _on_rollout_end(self):
         self.rollouts += 1
         if self.rollouts % self.eval_every == 0:
-            self._check(f"iteration {self.rollouts} of this run")
+            self.tests_since_best = 0 if self._check(f"iteration {self.rollouts} of this run") \
+                else self.tests_since_best + 1
+            if (self.stop_after is not None and self.tests_since_best >= self.stop_after
+                    and self.rollouts >= self.min_iterations):
+                print(f"[best model] no new best in the last {self.tests_since_best} tests "
+                      f"({self.tests_since_best * self.eval_every} iterations): stopping early")
+                self.stop_now = True
 
     def _on_step(self):
-        return True
+        return not self.stop_now  # False ends model.learn()
 
     def evaluate(self):
         """(full episodes, average length, average hits) over the fixed test episodes."""
@@ -166,6 +196,7 @@ class BestModelKeeper(BaseCallback):
         return int(full.sum()), float(length.mean()), float(hits.mean())
 
     def _check(self, label):
+        """Test the current policy; keep it if it's the best so far. Returns True if it was."""
         t0 = time.time()
         full, length, hits = self.evaluate()
         score = (full, length)
@@ -176,8 +207,9 @@ class BestModelKeeper(BaseCallback):
             self.best_state = (copy.deepcopy(self.model.policy.state_dict()),
                                copy.deepcopy(self.model.policy.optimizer.state_dict()))
             print(f"[best model] {label}: {text}  <- new best")
-        else:
-            print(f"[best model] {label}: {text}  (best is still {self.best_label})")
+            return True
+        print(f"[best model] {label}: {text}  (best is still {self.best_label})")
+        return False
 
     def finish(self):
         """Test the current policy once more, then put the best policy back into the model."""
@@ -206,10 +238,17 @@ def use_filtered_logger(model, resume):
 
 
 def train(resume=False):
-    # 8 sims in parallel collect data faster
-    env = make_vec_env(JuggleEnv, n_envs=8, env_kwargs={"multi": MULTI})
+    # 8 sims in parallel collect data faster. hard_starts: some training episodes start from a
+    # difficult position (MULTI_HARD_START_PROB in juggle_env.py); the best-model tests don't.
+    env = make_vec_env(JuggleEnv, n_envs=8, env_kwargs={"multi": MULTI, "hard_starts": True})
     print(f"Training the {'multi' if MULTI else 'single'}-ball version -> {MODEL_FILE}.zip")
     if resume and os.path.exists(MODEL_FILE + ".zip"):
+        saved_shape = PPO.load(MODEL_FILE).observation_space.shape
+        if saved_shape != env.observation_space.shape:
+            sys.exit(f"{MODEL_FILE}.zip expects {saved_shape[0]} observation values, the env now gives "
+                     f"{env.observation_space.shape[0]} (number of balloons, action smoothing, or extra "
+                     f"observation changed). It can't continue; train from scratch without --continue "
+                     f"(back the old file up first if you want to keep it).")
         # target_kl, learning_rate and gamma passed here too: a loaded model otherwise keeps the
         # values it was saved with
         model = PPO.load(MODEL_FILE, env=env, tensorboard_log=TB_LOG,
@@ -246,7 +285,7 @@ def watch():
     model = PPO.load(MODEL_FILE)
     if model.observation_space.shape != env.observation_space.shape:
         sys.exit(f"{MODEL_FILE}.zip was trained with a different observation size than the env has "
-                 f"now (number of balloons, or action smoothing turned on/off). "
+                 f"now (number of balloons, action smoothing, or extra observation turned on/off). "
                  f"Retrain it: python3 train.py{' --multi' if MULTI else ''}")
     obs, _ = env.reset()
     env.render()  # opens the viewer
