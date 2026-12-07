@@ -69,23 +69,30 @@ class UR5eArm:
                                  self.ee_site_id, vel, 0)
         return vel[3:]
 
+    @property
+    def targets(self) -> np.ndarray:
+        """Joint angles (radians) the actuators are currently driving toward."""
+        return self.data.ctrl[self.act_idx].copy()
+
     # ---------- commanding ----------
     def set_targets(self, joint_targets: np.ndarray):
         """Command absolute joint angles (radians). Actuators are position servos."""
         self.data.ctrl[self.act_idx] = np.clip(joint_targets, self.ctrl_low, self.ctrl_high)
 
-    def set_targets_from_action(self, action: np.ndarray, low: np.ndarray, high: np.ndarray):
-        """Map a policy action in [-1, 1] to joint targets around the home pose.
+    def targets_from_action(self, action: np.ndarray, low: np.ndarray, high: np.ndarray) -> np.ndarray:
+        """Map a policy action in [-1, 1] to joint targets around the home pose (doesn't command them).
 
         low / high are how far each joint may go below / above home (low <= 0 <= high).
         action 0 -> home, +1 -> home + high, -1 -> home + low. The two sides can differ,
         so a joint can swing far one way but only a little the other.
-
-        TODO: try other mappings, e.g. small deltas from the current targets.
         """
         action = np.clip(action, -1.0, 1.0)
         offset = np.where(action >= 0, action * high, -action * low)
-        self.set_targets(self.home_qpos + offset)
+        return self.home_qpos + offset
+
+    def set_targets_from_action(self, action: np.ndarray, low: np.ndarray, high: np.ndarray):
+        """targets_from_action, then command those targets."""
+        self.set_targets(self.targets_from_action(action, low, high))
 
     def action_from_targets(self, targets: np.ndarray, low: np.ndarray, high: np.ndarray):
         """Inverse of set_targets_from_action: joint targets -> action in [-1, 1]."""

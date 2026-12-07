@@ -90,8 +90,9 @@ def watch():
     env = JuggleEnv(render_mode="human", max_episode_steps=None, multi=MULTI)
     model = PPO.load(MODEL_FILE)
     if model.observation_space.shape != env.observation_space.shape:
-        sys.exit(f"{MODEL_FILE}.zip was trained with a different number of balloons than "
-                 f"the scene has now. Retrain it: python3 train.py{' --multi' if MULTI else ''}")
+        sys.exit(f"{MODEL_FILE}.zip was trained with a different observation size than the env has "
+                 f"now (number of balloons, or action smoothing turned on/off). "
+                 f"Retrain it: python3 train.py{' --multi' if MULTI else ''}")
     obs, _ = env.reset()
     env.render()  # opens the viewer
     while env.viewer.is_running():
